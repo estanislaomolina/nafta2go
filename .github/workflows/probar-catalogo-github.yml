@@ -1,0 +1,71 @@
+name: Probar catálogo de Energía desde GitHub
+
+on:
+  push:
+    branches: [ci/probar-catalogo-github]
+    paths: ['.github/workflows/probar-catalogo-github.yml']
+
+permissions: {}
+
+jobs:
+  probar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Descargar el catálogo y verificar el CSV público
+        shell: bash
+        run: |
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --connect-timeout 12 --max-time 45 \
+            'https://datos.energia.gob.ar/api/3/action/package_show?id=precios-en-surtidor' \
+            --output catalogo.json
+          python3 - <<'PY' > recurso.json
+          import json
+          from urllib.parse import urlsplit
+
+          with open("catalogo.json", encoding="utf-8") as catalog:
+              payload = json.load(catalog)
+          assert payload["success"], "El catálogo respondió sin éxito"
+          resources = payload["result"]["resources"]
+          matches = [resource for resource in resources if resource["id"] == "3805dd67-4b26-456f-8d9f-261ccd37bb4a"]
+          assert len(matches) == 1, "No está identificado el CSV vigente observado en el catálogo"
+          resource = matches[0]
+          url = urlsplit(resource["url"])
+          assert url.scheme == "https" and url.hostname == "datos.energia.gob.ar", "Origen inesperado del CSV"
+          assert resource["format"] == "CSV", "El recurso ya no es CSV"
+          print(json.dumps(resource))
+          PY
+
+          csv_url="$(python3 -c 'import json; print(json.load(open("recurso.json"))["url"])')"
+          curl --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --connect-timeout 12 --max-time 140 \
+            --max-filesize 80000000 --output precios.csv \
+            --write-out 'CSV HTTP %{http_code}; bytes descargados %{size_download}\n' \
+            -- "$csv_url"
+          python3 - <<'PY'
+          import csv
+          import hashlib
+          import json
+          from pathlib import Path
+
+          with open("recurso.json", encoding="utf-8") as source:
+              resource = json.load(source)
+          with open("precios.csv", encoding="utf-8-sig", newline="") as prices:
+              reader = csv.DictReader(prices)
+              required = {"idempresa", "idproducto", "precio", "fecha_vigencia", "latitud", "longitud"}
+              assert required.issubset(reader.fieldnames or ()), "El CSV no tiene las columnas esperadas"
+              rows = sum(1 for _ in reader)
+          assert rows, "El CSV no trajo registros"
+          path = Path("precios.csv")
+          if resource.get("size"):
+              assert path.stat().st_size == int(resource["size"]), "La descarga no coincide con el tamaño publicado"
+          with path.open("rb") as prices:
+              checksum = hashlib.file_digest(prices, "sha256").hexdigest()
+          print(f"Recurso: {resource['name']}")
+          print(f"Modificado según el catálogo: {resource.get('last_modified')}")
+          print(f"Filas: {rows}; SHA-256: {checksum}")
+          PY
